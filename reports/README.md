@@ -2,7 +2,8 @@
 
 ## Adversarial Robustness Across Verification and Transfer in Deep Neural Classifiers
 
-**Authors:** Prashit Vora, Jeetraj, and Manik Lal Das  
+**Authors:** Prashit Vora, Jeetraj, and Manik Lal Das
+
 **Institution:** Dhirubhai Ambani University / DA-IICT, Gandhinagar, India
 
 [Open the PDF](adversarial_robustness_report.pdf) · [Original Drive file](https://drive.google.com/file/d/1GwQyHNtJDsBsAScJ2gA_QL0i3A6nT3Ak/view) · [Research walkthrough](../research-notes/README.md)
