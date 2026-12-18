@@ -1,125 +1,141 @@
-# DeepPoly & learned adversarial attacks
+# Neural Network Robustness: DeepPoly & Cross-Model RL Attacks
 
-**Can we prove that a classifier is robust—and can an attacker learn a strategy that works on a model it has never seen?**
+**A research internship on proving robustness, learning adversarial attacks, and testing whether an attack policy transfers to an unseen model architecture.**
 
-This repository follows those two questions through a summer research internship at DA-IICT. We began by reading the original DeepPoly paper and several related papers, then implemented the methods to understand the details. From that work, I proposed a second direction: training a reinforcement-learning agent to attack neural networks and testing whether its strategy transfers across model families.
+This work began at DA-IICT by reading the original DeepPoly paper and several related papers, then implementing the methods to understand them. **Prashit Vora proposed the project's RL direction:** train an agent to choose adversarial perturbations, then freeze its learned policy and test it on a model family it had never trained against.
 
-[Read the research report](reports/adversarial_robustness_report.pdf) · [Follow the walkthrough](research-notes/README.md) · [Inspect the results](research-notes/03-results.md) · [Run the code](research-notes/04-running-the-experiments.md)
+[Research report](reports/adversarial_robustness_report.pdf) · [Experiment and benchmark guide](docs/research/BENCHMARKS.md) · [Methods walkthrough](research-notes/README.md)
 
-## What we built
+**Research team:** Prashit Vora and Jeetraj, mentored by Prof. Manik Lal Das. The RL proposal is Prashit's contribution to the research direction; the implementation and experiments are presented as collaborative work. Existing RL attack literature is discussed in the report; no field-wide priority claim is made.
 
-| Part | Question | Implementation |
+## What we investigated
+
+| Question | What we built | What we measured |
 | --- | --- | --- |
-| DeepPoly on MNIST | Can bounds prove that every allowed perturbation preserves the correct prediction? | Symbolic affine bounds, ReLU relaxations, a certification check, and certification-aware training in [the notebook](deeppoly_mnist.ipynb) |
-| Learned attacks on CIFAR-10 | Can a policy trained on two architecture families attack a third without further learning? | A recurrent PPO attacker, family-level GroupDRO weighting, patch actions, and [a frozen evaluation protocol](rl_transfer/research_protocol.py) |
-| Experiment infrastructure | Are the comparisons fair and traceable? | Query accounting, shared eligible cohorts, checkpoint digests, matched controls in the RTX stages, source validation, and [committed evidence bundles](docs/research) |
+| Can a verifier rule out every allowed perturbation? | Educational DeepPoly for MNIST ReLU networks and a differentiable bound-based training loss | Clean accuracy, fraction certified in selected clean-correct cohorts, certified margins |
+| Can an RL attacker reuse its strategy on an unseen architecture? | Recurrent PPO with patch actions and GroupDRO source-family weighting | Attack success, query efficiency, and frozen cross-family transfer |
+| Can we improve source learning enough to justify further transfer tests? | Behavior cloning, component ablations, richer observations, an action-conditioned actor, and temperature diagnostics | Gains over controls and prespecified continuation criteria |
 
-The DeepPoly method comes from Singh et al.; implementing it was part of learning the subject. The RL direction was an idea I proposed during the internship. RL-based attacks already exist in the literature, so I do not claim to have invented them. The question here is specifically about frozen cross-family reuse under a limited score-query budget.
+The verification and attack studies are separate. The RL agent was not evaluated against the DeepPoly-trained defense, and no frontier language models were evaluated.
 
-The report credits **Prashit Vora, Jeetraj, and Prof. Manik Lal Das**. This is collaborative research; the personal account above identifies the origin of the RL direction rather than claiming sole authorship of every component.
+## Our RL research idea
 
-## Results at a glance
+We wanted to learn the **search strategy**, rather than generate just one adversarial image. The agent observes the classifier's scores, chooses its next perturbation, and learns from the outcome. The research question is whether that experience survives an architecture change without further training.
 
-### 1. DeepPoly training improved the saved MNIST result
+~~~text
+Classical CNN + Modern CNN  -> freeze policy -> Patch transformer
+Classical CNN + Transformer -> freeze policy -> Modern CNN
+Modern CNN + Transformer   -> freeze policy -> Classical CNN
+~~~
 
-At an L∞ radius of 0.05:
+For the main 4×4 grid, 16 patches × 3 RGB channels × 2 signs give **96 actions**. Proposals are projected into an L∞ ball of radius 8/255 around the original image. The GRU uses score feedback and episode history; later variants add action history and image-patch statistics.
 
-| Measure | Cross-entropy baseline | DeepPoly-trained |
+The dense reward in the three-seed study is:
+
+~~~text
+margin = probability(correct class) - largest rival probability
+reward = 5 × (previous margin - proposal margin)
+         + 2 × misclassification - 0.01
+~~~
+
+This rewards progress toward a wrong prediction, adds a success bonus, and charges for each query. [Implementation](rl_transfer/rewards.py) · [Worked examples and training details](research-notes/02-the-attacker.md).
+
+During frozen target evaluation, the attacker sees scores, not target gradients or weights. Episode memory can change, but persistent policy parameters stay fixed. Every call, including initialization and rejected proposals, counts against the budget.
+
+## Benchmarks and main results
+
+### DeepPoly: saved MNIST experiment
+
+| Measure | Cross-entropy baseline | Bound-aware training |
 | --- | ---: | ---: |
 | Clean test accuracy | 93.64% | 94.12% |
-| Certified fraction of the selected clean-correct cohort | 6% | 62% |
-| Mean certified margin | −5.8963 | +0.7822 |
+| Certified fraction at ε = 0.01 | 93% | 97% |
+| Certified fraction at ε = 0.03 | 40% | 84% |
+| Certified fraction at ε = 0.05 | 6% | 62% |
+| Mean certified margin at ε = 0.05 | −5.8963 | +0.7822 |
 
-These are **saved educational results**, using each model's own first 100 correctly classified test images. The cohorts differ, and the verifier has not had an independent floating-point soundness audit. The notebook's current wider configuration was edited after that run and was not re-executed for these numbers. See [the exact setup and limitations](research-notes/01-deeppoly.md).
+**Denominator:** each model's own first 100 correctly classified test images. These percentages are conditional on different selected cohorts, not certified accuracy over the full test set. This is an educational implementation without an independent floating-point soundness audit.
 
-### 2. The learned attacker did not establish a transfer advantage
+The stored results came from an earlier 784 → 64 → 32 → 10 network. The current wider notebook configuration was edited afterward and did not produce these numbers. [Exact setup and limitations](research-notes/01-deeppoly.md) · [Notebook](deeppoly_mnist.ipynb).
 
-Three seeds × three held-out families; CIFAR-10; 25 total score calls per image, including initialization; L∞ radius 8/255.
+### RL transfer: three seeds and three held-out families
+
+**CIFAR-10 · seeds 17, 29, 41 · 9 runs · 25 total score calls per image · L∞ = 8/255.** Evaluation covered 1,859 eligible clean-correct image/run cases per method. Values are mean attack success rates across seeds.
 
 | Held-out family | Frozen PPO | Random actions | Score bandit | Score greedy |
 | --- | ---: | ---: | ---: | ---: |
-| Classical CNN | 1.45% | 1.74% | 1.17% | **13.55%** |
-| Modern CNN | 1.01% | 1.29% | 2.50% | **15.49%** |
-| Patch transformer | 1.65% | 1.84% | 4.02% | **27.20%** |
+| Classical CNN | 1.45% | 1.74% | 1.17% | 13.55% |
+| Modern CNN | 1.01% | 1.29% | 2.50% | 15.49% |
+| Patch transformer | 1.65% | 1.84% | 4.02% | 27.20% |
 
-Values are mean attack success rates across seeds 17, 29, and 41. The policy remained frozen during deployment. In this pilot, score greedy also used a larger proposal and rollback, so this table is a comparison with a strong reference, not a clean isolation of the learning algorithm. [Per-seed results and intervals](docs/research/cifar10_m4_study_summary.md).
+![Attack success by held-out model family](docs/research/figures/cifar10_m4_study_asr.svg)
 
-![Attack success across the three held-out model families](docs/research/figures/cifar10_m4_study_asr.svg)
+**Finding:** the tested RL policy did not establish a transfer advantage. Its mean ASR was below random in every family, while score greedy was much stronger. The promotion criteria were not met.
 
-### 3. Later studies tested learning before reopening hidden targets
+**Comparison limit:** greedy used larger 8/255 proposals with rollback; PPO used 2/255 without rollback. Equal query budgets did not make the operators identical. Later RTX experiments matched them. The victims are custom small models, not a standard pretrained-model or state-of-the-art attack benchmark.
 
-The RTX experiments used stronger victims, a 50-call budget, and a shared 2/255 proposal with rollback for learned and control methods.
+[Per-seed counts and confidence intervals](docs/research/cifar10_m4_study_summary.md) · [Detailed results](docs/research/cifar10_m4_study_results.json) · [Configuration](configs/rl_transfer/cifar10_m4_study.json).
 
-| Stage | What changed | Outcome |
-| --- | --- | --- |
-| Phase 1 | Gradient-teacher behavior cloning, PPO, component ablations; 30 fold/seed runs | Hybrid ASR 7.05% vs. greedy 5.61%, but the required source gains and BC criteria were not met |
-| Phase 2 Stage B | Richer observations, soft distillation, action-conditioned actor | Learned ASR 6.01% vs. greedy 6.44%; screen failed |
-| Calibration | Five sampling temperatures for frozen Stage B policies | No temperature repaired performance across all folds |
-| D1 / D2 residual ranking | Learn a correction to greedy, with a fallback | D1 had mixed source results; D2 always fell back to greedy and added zero gain |
+### Later RTX studies: establish learning before reopening hidden targets
 
-Phase 1, Stage B, and calibration have [code and compact evidence in this repository](research-notes/03-results.md#where-the-evidence-lives). **D1/D2 are reported in the supplied PDF; their standalone implementation and raw evidence are not present in this main-branch snapshot.** Their numbers should be read with that distinction in mind.
+These stages used stronger fitted victims, 50 calls, and a shared 2/255 proposal with rollback. Their metrics are **source-side results**, not held-out-family transfer results.
 
-The later RTX workflow made **zero hidden-target attack calls**. Earlier M4 target evaluations did take place; “zero” refers to the later workflow, not to the entire project.
+| Experiment | Scope | Result | Decision |
+| --- | --- | --- | --- |
+| Phase 1: behavior cloning + GroupDRO + PPO, with ablations | 30 fold/seed runs; exact-source and new-instance slices | Hybrid ASR 7.05% vs. greedy 5.61%; AUC 3.25% vs. 2.47% | Mean gains did not meet source and BC criteria |
+| Stage B: richer observations, soft teacher targets, shared action scorer | 3 folds, 1 development seed, 12 conditions | Learned ASR 6.01% vs. greedy 6.44%; 1/12 conditions improved both ASR and AUC | Screen failed |
+| Calibration: five temperatures for frozen Stage B policies | 9,000 result rows; 376,142 source calls | No temperature matched greedy on both metrics in every fold | Tested repair failed |
+| D1/D2: residual correction to greedy with fallback | Source-only results described in the report | D1 mixed; D2 always fell back to greedy and added zero gain | No further target test; standalone code/raw bundles absent from this snapshot |
 
-## What the work taught us
+**Zero hidden-target attack calls were made in the later RTX workflow.** Earlier M4 target evaluations did take place. The later stages stopped because source-learning requirements were not met.
 
-The useful outcome was learning where the approach stopped working. In the M4 study, the learned policy stayed near random while score greedy found many more attacks. Later source-side checks showed that richer observations, teacher supervision, and temperature changes did not establish the required advantage. The report's final fallback experiment preserved the baseline but added nothing.
+[Benchmark guide and exact evidence](docs/research/BENCHMARKS.md) · [Full experiment narrative](research-notes/03-results.md).
 
-This points toward establishing source-task competence and testing individual design changes before scaling the experiment. It does not show that RL attacks or cross-model transfer fail in general.
+## What this work contributes to AI safety
 
-DeepPoly and the attacker were studied separately. We have **not** demonstrated an RL attack against a DeepPoly-certified model, nor evaluated frontier language models.
+- **Implementation:** understanding certification through symbolic bounds, ReLU relaxations, and bound-aware training.
+- **Research direction:** testing frozen reuse of a learned attack strategy across architecture families.
+- **Evaluation infrastructure:** shared eligible cohorts, query traces, policy digests, source/target separation, matched RTX operators, and checksummed evidence.
+- **A documented negative result:** the tested learned attackers did not establish the required advantage. Source-task competence and policy design need work before stronger transfer claims or larger runs.
 
-## A guided route through the project
+An unsuccessful attacker does not establish safety. These findings concern the tested datasets, models, operators, and budgets; they do not rule out RL attacks or transferable attacks in general.
 
-1. [How DeepPoly works here](research-notes/01-deeppoly.md): bounds, ReLU cases, the training loss, and the saved MNIST run.
-2. [How the attacker works](research-notes/02-the-attacker.md): observations, actions, reward functions with examples, PPO, and GroupDRO.
-3. [What happened in the experiments](research-notes/03-results.md): the progression from pilot to source-only diagnostics, with evidence and caveats.
-4. [Running and inspecting the experiments](research-notes/04-running-the-experiments.md): installation, entry points, output files, and reproducibility limits.
+## Read or run the project
 
-For the original detailed command and experiment reference, see [the preserved previous README](research-notes/experiment-reference.md).
+| Start here | Purpose |
+| --- | --- |
+| [Research report](reports/adversarial_robustness_report.pdf) | Collaborative write-up; no peer-reviewed publication status is claimed |
+| [Benchmark guide](docs/research/BENCHMARKS.md) | Settings, metric definitions, baselines, and evidence locations |
+| [DeepPoly walkthrough](research-notes/01-deeppoly.md) | Bounds, robust loss, and saved MNIST experiment |
+| [RL walkthrough](research-notes/02-the-attacker.md) | State, actions, rewards, PPO, and GroupDRO |
+| [Results walkthrough](research-notes/03-results.md) | Experiment progression and interpretation |
+| [Reproduction guide](research-notes/04-running-the-experiments.md) | Fresh-clone runs, artifact prerequisites, and limits |
 
-## Quick start
-
-Use Python 3.10+ and [uv](https://docs.astral.sh/uv/). From a checkout:
+Use Python 3.10+ and [uv](https://docs.astral.sh/uv/) from the repository root:
 
 ~~~bash
-git clone https://github.com/jeetrex17/deeppoly.git
-cd deeppoly
 uv sync --extra vision --extra analysis --extra notebook --extra test
 uv run pytest -q
-~~~
 
-To check that the CIFAR pipeline runs:
-
-~~~bash
+# Pipeline check; does not reproduce the tables.
 uv run python -m rl_transfer.cifar_cli \
   --config configs/rl_transfer/cifar10_m4_quick.json \
   --device auto
+
+# Full three-seed M4 study configuration.
+uv run python -m rl_transfer.cifar_study_cli \
+  --config configs/rl_transfer/cifar10_m4_study.json \
+  --device auto
 ~~~
 
-This downloads CIFAR-10 and trains small models. It is a feasibility run, not a reproduction of the result tables. CPU execution is supported but slower; automatic selection can use available accelerator backends. The recorded studies used Apple M4/MPS and RTX 2080 Ti/CUDA.
+The CIFAR configurations download data. Recorded hardware was M4/MPS and RTX 2080 Ti/CUDA. Some later stages require local checkpoints not distributed here; the committed evidence can be inspected without retraining.
 
-## Code map
+Core code: [rewards](rl_transfer/rewards.py), [actions/projection](rl_transfer/actions.py), [GRU/PPO](rl_transfer/recurrent.py), [frozen protocol](rl_transfer/research_protocol.py), [operator matching](rl_transfer/operator.py), [family weighting](rl_transfer/population.py), [tests](tests).
 
-| Start here | What to look for |
-| --- | --- |
-| [deeppoly_mnist.ipynb](deeppoly_mnist.ipynb) | Bound propagation, certified margins, and robust training |
-| [adversarial_game.py](adversarial_game.py) | Separate PGD/adversarial-training experiment |
-| [rl_transfer/rewards.py](rl_transfer/rewards.py) | Dense margin reward and legacy alternatives |
-| [rl_transfer/actions.py](rl_transfer/actions.py) | Patch catalog and L∞ projection |
-| [rl_transfer/recurrent.py](rl_transfer/recurrent.py) | GRU actor–critic and PPO update |
-| [rl_transfer/research_protocol.py](rl_transfer/research_protocol.py) | Observation construction, source training, frozen attacks |
-| [rl_transfer/operator.py](rl_transfer/operator.py) | Shared acceptance/rollback contract |
-| [rl_transfer/population.py](rl_transfer/population.py) | Balanced family scheduling and GroupDRO weights |
-| [configs/rl_transfer](configs/rl_transfer) | Stage-specific budgets and hyperparameters |
-| [tests](tests) | Reward, protocol, source isolation, artifact, and evaluation checks |
+## Background and scope
 
-The older DQN, rotation, and speech notebooks are exploratory prototypes. They are not evidence for the completed PPO transfer study. The zero-knowledge direction in [research_idea.md](research_idea.md) is a proposal, not a completed system.
+DeepPoly is the method of Singh et al., *An Abstract Domain for Certifying Neural Networks*, POPL 2019. [Reference implementation](https://github.com/eth-sri/eran) · [Paper studied](resarch-paper/DeepPoly.pdf). The report contains the related verification, PGD, SimBA, PPO, GroupDRO, and RL-attack bibliography.
 
-## Report and reading
+The DQN, rotation, and speech notebooks are exploratory prototypes. The zero-knowledge direction in [research_idea.md](research_idea.md) is a proposal. These are not additional completed PPO results. [The previous detailed experiment reference](research-notes/experiment-reference.md) remains available.
 
-- **[Adversarial Robustness Across Verification and Transfer in Deep Neural Classifiers](reports/adversarial_robustness_report.pdf)** — the supplied research report, preserved as a PDF. [Original Drive copy](https://drive.google.com/file/d/1GwQyHNtJDsBsAScJ2gA_QL0i3A6nT3Ak/view). This repository does not claim peer-reviewed publication.
-- **DeepPoly:** Singh et al., *An Abstract Domain for Certifying Neural Networks*, POPL 2019. [Reference implementation](https://github.com/eth-sri/eran); [paper copy](resarch-paper/DeepPoly.pdf).
-- The report contains the attack and verification bibliography, including PGD, SimBA, PPO, GroupDRO, and related RL attacks. [Other papers studied](resarch-paper).
-
-The attack code is for robustness experiments on public benchmarks and models researchers own or have permission to test.
+Attack code is intended for authorized robustness research on public benchmarks or models researchers own or have permission to test.
